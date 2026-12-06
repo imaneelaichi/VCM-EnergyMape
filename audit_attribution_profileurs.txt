@@ -1,0 +1,779 @@
+﻿
+  v6_profiling.py:1:# -*- coding: utf-8 -*-
+  v6_profiling.py:2:"""
+> v6_profiling.py:3:v6_profiling.py -- VCM-EnergyMap V6 : chronologie d'énergie 
+PARTITIONNÉE, branchée sur le `Profiler` existant.
+  v6_profiling.py:4:
+  v6_profiling.py:5:PRINCIPE
+  v6_profiling.py:6:  `V6Profiler` hérite de `profiling.Profiler` (non modifié) et 
+est passé au codec à la place du profileur de base :
+  v6_profiling.py:7:  le codec appelle déjà `prof.stage(name)` et `prof.add(name, 
+seconds)` ; aucune ligne du codec n'est changée.
+  v6_profiling.py:8:  À chaque frontière (début d'image, entrée/sortie d'un stage 
+de premier niveau, fin d'image) UN instantané des compteurs
+> v6_profiling.py:9:  est pris. L'image est ainsi PARTITIONNÉE en segments 
+consécutifs :
+> v6_profiling.py:10:      stage 1 | intervalle | stage 2 | intervalle | ... | 
+intervalle
+  v6_profiling.py:11:  L'énergie d'un segment est la différence de deux 
+instantanés (entiers exacts) : la somme des segments est EXACTEMENT
+> v6_profiling.py:12:  l'énergie de l'image (identité vérifiée par 
+`FrameEnergy.check()`), il ne peut donc pas y avoir de double comptage.
+  v6_profiling.py:13:  * Les `prof.add` directs du codec (accumulateurs des 
+boucles entrelacées) ne créent PAS d'instantané : ils sont rattachés
+> v6_profiling.py:14:    à l'intervalle où ils ont eu lieu. Leurs temps sont 
+conservés (sous-opérations), mais AUCUNE énergie n'est attribuée aux
+> v6_profiling.py:15:    sous-opérations : l'énergie existe pour l'intervalle 
+(bloc) entier.
+> v6_profiling.py:16:  * Un intervalle sans stage ni accumulateur est un 
+intervalle NON ATTRIBUÉ (latence d'instrumentation + code intermédiaire) :
+  v6_profiling.py:17:    il est identifié, jamais redistribué.
+  v6_profiling.py:18:
+  v6_profiling.py:19:CLASSIFICATION (générique)
+  v6_profiling.py:20:  Les tables composant <-> fonctions réelles vivent dans 
+`v6_encoder_profiler.py` et `v6_decoder_profiler.py`.
+> v6_profiling.py:21:  Ce module fournit les types (`ComponentSpec`, `BlockSpec`, 
+`GroupSpec`, `CodecMapping`) et `classify_frame`/`component_rows`.
+  v6_profiling.py:22:"""
+  v6_profiling.py:23:from __future__ import annotations
+  v6_profiling.py:24:
+  v6_profiling.py:25:import json
+  v6_profiling.py:26:import math
+  v6_profiling.py:32:from profiling import Profiler                         # 
+projet VCM, non modifié
+  v6_profiling.py:33:
+> v6_profiling.py:34:import v6_energy_v61 as E
+  v6_profiling.py:35:
+  v6_profiling.py:36:
+  v6_profiling.py:37:# ------------------------------------------------------------
+----------------------------------- segments / images
+  v6_profiling.py:38:@dataclass
+  v6_profiling.py:39:class Segment:
+  v6_profiling.py:45:    delta: E.CounterDelta
+  v6_profiling.py:46:    time_profiler_s: Optional[float] = None    # durée vue 
+par Profiler.stage (stage uniquement)
+> v6_profiling.py:47:    virtual_adds: List[Tuple[str, float]] = 
+field(default_factory=list)    # accumulateurs rattachés à un intervalle
+  v6_profiling.py:48:    nested: List[Tuple[str, float]] = 
+field(default_factory=list)          # stages imbriqués (temps seulement)
+  v6_profiling.py:49:
+  v6_profiling.py:50:
+  v6_profiling.py:51:@dataclass
+> v6_profiling.py:52:class FrameEnergy:
+  v6_profiling.py:53:    ordinal: int
+  v6_profiling.py:54:    idx: int
+  v6_profiling.py:55:    ftype: str
+  v6_profiling.py:56:    direction: str
+  v6_profiling.py:57:    phase: str
+  v6_profiling.py:64:    def check(self) -> dict:
+  v6_profiling.py:65:        """Cohérence segments / image : égalité exacte des 
+entiers du compteur et de l'horloge matérielle."""
+> v6_profiling.py:66:        return E.verify_partition(self.total, [s.delta for s 
+in self.segments])
+  v6_profiling.py:67:
+  v6_profiling.py:68:
+  v6_profiling.py:69:class V6Profiler(Profiler):
+> v6_profiling.py:70:    """Profiler + chronologie d'énergie partitionnée. Les 
+enregistrements de temps du `Profiler` de base (`records`,
+  v6_profiling.py:71:    `frames`) restent identiques à ceux d'un `Profiler` non 
+instrumenté (testé)."""
+  v6_profiling.py:72:
+> v6_profiling.py:73:    def __init__(self, reader: E.EnergyReader, device: str = 
+"cpu"):
+  v6_profiling.py:74:        super().__init__(device)
+  v6_profiling.py:75:        self.reader = reader
+  v6_profiling.py:76:        self.context: dict = {}
+> v6_profiling.py:77:        self.energy_frames: List[FrameEnergy] = []
+  v6_profiling.py:78:        self._fr: Optional[dict] = None
+  v6_profiling.py:79:        self._depth = 0
+  v6_profiling.py:80:        self._top: Optional[str] = None
+  v6_profiling.py:81:        self._ordinal = 0
+  v6_profiling.py:82:
+  v6_profiling.py:91:        st = {"idx": idx, "ftype": ftype, "dir": direction, 
+"phase": self._phase, "snaps": [], "events": [],
+  v6_profiling.py:92:              "virtual": [], "stage_seconds": {}, "nested": 
+[]}
+> v6_profiling.py:93:        st["snaps"].append(self._snap())
+  v6_profiling.py:94:        self._fr, self._depth, self._top = st, 0, None
+  v6_profiling.py:95:        try:
+  v6_profiling.py:96:            with super().frame(idx, ftype, direction):
+  v6_profiling.py:97:                yield
+  v6_profiling.py:98:        finally:
+> v6_profiling.py:99:            st["snaps"].append(self._snap())
+  v6_profiling.py:100:            self._fr, self._depth, self._top = None, 0, None
+  v6_profiling.py:101:            self._close_frame(st)
+  v6_profiling.py:102:
+  v6_profiling.py:103:    @contextmanager
+  v6_profiling.py:104:    def stage(self, name: str, category: Optional[str] = 
+None):
+  v6_profiling.py:108:                yield
+  v6_profiling.py:109:            return
+> v6_profiling.py:110:        if self._depth > 0:                           # 
+stage imbriqué : temps seulement, pas de partition
+  v6_profiling.py:111:            self._depth += 1
+  v6_profiling.py:112:            try:
+  v6_profiling.py:113:                with super().stage(name, category):
+  v6_profiling.py:114:                    yield
+  v6_profiling.py:115:            finally:
+  v6_profiling.py:116:                self._depth -= 1
+  v6_profiling.py:117:            return
+> v6_profiling.py:118:        st["snaps"].append(self._snap())
+> v6_profiling.py:119:        st["events"].append(("enter", name, len(st["snaps"]) 
+- 1))
+  v6_profiling.py:120:        self._depth, self._top = 1, name
+  v6_profiling.py:121:        try:
+  v6_profiling.py:122:            with super().stage(name, category):
+  v6_profiling.py:123:                yield
+  v6_profiling.py:124:        finally:
+  v6_profiling.py:125:            self._depth, self._top = 0, None
+> v6_profiling.py:126:            st["snaps"].append(self._snap())
+> v6_profiling.py:127:            st["events"].append(("exit", name, 
+len(st["snaps"]) - 1))
+  v6_profiling.py:128:
+  v6_profiling.py:129:    def add(self, name: str, seconds: float, category: 
+Optional[str] = None):
+  v6_profiling.py:130:        super().add(name, seconds, category)
+  v6_profiling.py:131:        st = self._fr
+  v6_profiling.py:132:        if st is None:
+  v6_profiling.py:133:            return
+  v6_profiling.py:134:        if self._depth == 0:                          # 
+accumulateur direct du codec (boucle entrelacée)
+> v6_profiling.py:135:            st["virtual"].append((len(st["events"]), name, 
+float(seconds)))
+  v6_profiling.py:136:        elif self._depth == 1 and name == self._top:  # fin 
+du stage de premier niveau (appel de Profiler.stage)
+  v6_profiling.py:137:            st["stage_seconds"][len(st["events"]) - 1] = 
+float(seconds)
+  v6_profiling.py:138:        else:                                         # 
+sous-stage ou add imbriqué
+> v6_profiling.py:139:            st["nested"].append((len(st["events"]) - 1, 
+name, float(seconds)))
+  v6_profiling.py:140:
+> v6_profiling.py:141:    # -------------------------------------------------------
+------------------------------------- partition
+  v6_profiling.py:142:    def _close_frame(self, st: dict) -> None:
+  v6_profiling.py:143:        snaps, events = st["snaps"], st["events"]
+  v6_profiling.py:144:        pkg = self.reader.pkg_channel
+  v6_profiling.py:145:        segs: List[Segment] = []
+  v6_profiling.py:146:        cursor, prev_stage, seq = 0, None, 0
+  v6_profiling.py:153:            name = enter[1]
+  v6_profiling.py:154:            gap_v = virtuals_at(j)
+> v6_profiling.py:155:            segs.append(Segment(seq, "gap", 
+f"gap:{prev_stage or 'frame_start'}->{name}", prev_stage, name,
+  v6_profiling.py:156:                                E.delta(snaps[cursor], 
+snaps[enter[2]], pkg), None, gap_v))
+  v6_profiling.py:157:            seq += 1
+  v6_profiling.py:158:            nested = [(n, s) for (pj, n, s) in st["nested"] 
+if pj == j]
+> v6_profiling.py:159:            segs.append(Segment(seq, "stage", name, 
+prev_stage, name, E.delta(snaps[enter[2]], snaps[exit_[2]], pkg),
+  v6_profiling.py:160:                                st["stage_seconds"].get(j), 
+[], nested))
+  v6_profiling.py:161:            seq += 1
+  v6_profiling.py:162:            cursor, prev_stage = exit_[2], name
+  v6_profiling.py:163:        gap_v = virtuals_at(len(events))
+  v6_profiling.py:164:        last = len(snaps) - 1
+> v6_profiling.py:165:        segs.append(Segment(seq, "gap", f"gap:{prev_stage or 
+'frame_start'}->frame_end", prev_stage, None,
+  v6_profiling.py:166:                            E.delta(snaps[cursor], 
+snaps[last], pkg), None, gap_v))
+> v6_profiling.py:167:        fe = FrameEnergy(self._ordinal, st["idx"], 
+st["ftype"], st["dir"], st["phase"], dict(self.context),
+  v6_profiling.py:168:                         snaps, segs, E.delta(snaps[0], 
+snaps[last], pkg), self.reader.origin)
+  v6_profiling.py:169:        self._ordinal += 1
+> v6_profiling.py:170:        self.energy_frames.append(fe)
+  v6_profiling.py:171:
+  v6_profiling.py:172:    def overhead_summary(self) -> dict:
+  v6_profiling.py:173:        """Coût de l'instrumentation : nombre d'instantanés 
+et latence cumulée (diagnostic)."""
+  v6_profiling.py:174:        lat = list(self.reader.latencies)
+> v6_profiling.py:175:        return {"n_snapshots": self.reader.n_snapshots, 
+"n_frames": len(self.energy_frames),
+  v6_profiling.py:176:                "latency_total_s": sum(lat), 
+"latency_median_s": sorted(lat)[len(lat) // 2] if lat else float("nan"),
+  v6_profiling.py:177:                "latency_max_s": max(lat) if lat else 
+float("nan")}
+  v6_profiling.py:178:
+  v6_profiling.py:179:
+  v6_profiling.py:180:# -----------------------------------------------------------
+------------------------------------ spécifications
+  v6_profiling.py:181:@dataclass(frozen=True)
+> v6_profiling.py:182:class ComponentSpec:
+> v6_profiling.py:183:    component: str
+  v6_profiling.py:184:    branch: str                # "I", "M" (mouvement), "R" 
+(résiduel) ou "-"
+  v6_profiling.py:185:    pipeline_stage: str        # preprocessing | encoding | 
+decoding | bitstream_io | postprocessing
+  v6_profiling.py:186:    description: str
+  v6_profiling.py:187:    code_ref: str
+  v6_profiling.py:188:    kind: str = "stage"        # "stage" | "io"
+  v6_profiling.py:191:@dataclass(frozen=True)
+  v6_profiling.py:192:class BlockSpec:
+> v6_profiling.py:193:    """Intervalle entre deux stages contenant une boucle 
+entrelacée dont les sous-opérations sont chronométrées par des
+  v6_profiling.py:194:    accumulateurs (`prof.add`) : TEMPS séparés, énergie du 
+bloc entier SEULEMENT."""
+> v6_profiling.py:195:    component: str
+  v6_profiling.py:196:    branch: str
+  v6_profiling.py:197:    pipeline_stage: str
+  v6_profiling.py:198:    description: str
+  v6_profiling.py:199:    code_ref: str
+  v6_profiling.py:200:    subops: Tuple[Tuple[str, str], ...]        # (nom de 
+sous-opération, nom de l'accumulateur du codec)
+  v6_profiling.py:204:class GroupSpec:
+  v6_profiling.py:205:    """Groupe de composants d'une même branche : énergie = 
+somme EXACTE des segments contigus entre le premier et le dernier
+> v6_profiling.py:206:    (les intervalles intermédiaires sont inclus et 
+comptés)."""
+  v6_profiling.py:207:    name: str
+  v6_profiling.py:208:    branch: str
+  v6_profiling.py:209:    members: Tuple[str, ...]
+  v6_profiling.py:210:    description: str
+  v6_profiling.py:211:
+  v6_profiling.py:214:class CodecMapping:
+  v6_profiling.py:215:    direction: str
+> v6_profiling.py:216:    stages: Dict[str, ComponentSpec]
+  v6_profiling.py:217:    blocks: List[BlockSpec]
+  v6_profiling.py:218:    groups: List[GroupSpec]
+  v6_profiling.py:219:
+  v6_profiling.py:220:
+> v6_profiling.py:221:IO_SPECS: Dict[str, ComponentSpec] = {
+> v6_profiling.py:222:    "image_read": ComponentSpec("image_read", "-", 
+"preprocessing", "lecture du fichier PNG",
+  v6_profiling.py:223:                                "test_base_profiled.py / 
+appelant : stage image_read", "io"),
+> v6_profiling.py:224:    "image_decode_png": ComponentSpec("image_decode_png", 
+"-", "preprocessing", "décodage PNG",
+  v6_profiling.py:225:                                      "profiling.IO_STAGES", 
+"io"),
+> v6_profiling.py:226:    "preprocess_to_tensor": 
+ComponentSpec("preprocess_to_tensor", "-", "preprocessing", "conversion en 
+tenseur",
+  v6_profiling.py:227:                                          
+"test_base_profiled.py / appelant : stage preprocess_to_tensor", "io"),
+> v6_profiling.py:228:    "bitstream_write": ComponentSpec("bitstream_write", "-", 
+"bitstream_io", "ajout de l'enregistrement au flux (mémoire)",
+  v6_profiling.py:229:                                     
+"bitstream.BitstreamWriter.add_frame", "io"),
+> v6_profiling.py:230:    "bitstream_read": ComponentSpec("bitstream_read", "-", 
+"bitstream_io", "lecture de l'enregistrement du flux",
+  v6_profiling.py:231:                                    
+"bitstream.BitstreamReader.next_frame", "io"),
+> v6_profiling.py:232:    "image_write": ComponentSpec("image_write", "-", 
+"postprocessing", "écriture du PNG reconstruit",
+  v6_profiling.py:233:                                 
+"test_base_profiled._save_png", "io"),
+  v6_profiling.py:234:}
+  v6_profiling.py:235:
+  v6_profiling.py:236:
+  v6_profiling.py:237:# -----------------------------------------------------------
+------------------------------------ classification
+  v6_profiling.py:239:class Classified:
+  v6_profiling.py:240:    segment: Segment
+> v6_profiling.py:241:    component: str
+  v6_profiling.py:242:    branch: str
+> v6_profiling.py:243:    kind: str                       # stage | io | block | 
+unassigned_gap | unmapped_stage | unmapped_block
+  v6_profiling.py:244:    pipeline_stage: str
+  v6_profiling.py:245:    code_ref: str
+  v6_profiling.py:246:    description: str
+  v6_profiling.py:247:    subtimes: Dict[str, float] = field(default_factory=dict)
+  v6_profiling.py:248:    unattributed_s: float = 0.0
+  v6_profiling.py:249:
+  v6_profiling.py:250:
+> v6_profiling.py:251:def classify_frame(fe: FrameEnergy, mapping: CodecMapping) 
+-> List[Classified]:
+  v6_profiling.py:252:    out: List[Classified] = []
+  v6_profiling.py:253:    for seg in fe.segments:
+  v6_profiling.py:254:        if seg.kind == "stage":
+  v6_profiling.py:255:            spec = mapping.stages.get(seg.name) or 
+IO_SPECS.get(seg.name)
+  v6_profiling.py:256:            if spec is None:
+> v6_profiling.py:257:                out.append(Classified(seg, 
+f"UNMAPPED:{seg.name}", "?", "unmapped_stage", "?", "", "stage absent de la 
+table"))
+  v6_profiling.py:258:            else:
+> v6_profiling.py:259:                out.append(Classified(seg, spec.component, 
+spec.branch, spec.kind, spec.pipeline_stage, spec.code_ref,
+  v6_profiling.py:260:                                      spec.description))
+  v6_profiling.py:261:            continue
+  v6_profiling.py:262:        names = {n for n, _ in seg.virtual_adds}
+  v6_profiling.py:263:        if not names:
+> v6_profiling.py:264:            out.append(Classified(seg, "unassigned_gap", 
+"-", "unassigned_gap", "-", "",
+> v6_profiling.py:265:                                  "intervalle sans stage ni 
+accumulateur : latence d'instrumentation + code intermédiaire"))
+  v6_profiling.py:266:            continue
+  v6_profiling.py:267:        hit = None
+  v6_profiling.py:268:        for b in mapping.blocks:
+  v6_profiling.py:269:            acc = {a for _, a in b.subops}
+  v6_profiling.py:270:            if names & acc and names <= acc:
+  v6_profiling.py:272:                break
+  v6_profiling.py:273:        if hit is None:
+> v6_profiling.py:274:            out.append(Classified(seg, "UNMAPPED_BLOCK:" + 
+",".join(sorted(names)), "?", "unmapped_block", "?", "",
+  v6_profiling.py:275:                                  "accumulateurs non 
+reconnus"))
+  v6_profiling.py:276:            continue
+  v6_profiling.py:277:        sub = {op: 0.0 for op, _ in hit.subops}
+  v6_profiling.py:278:        rev = {a: op for op, a in hit.subops}
+  v6_profiling.py:279:        for n, s in seg.virtual_adds:
+  v6_profiling.py:280:            sub[rev[n]] += s
+> v6_profiling.py:281:        out.append(Classified(seg, hit.component, 
+hit.branch, "block", hit.pipeline_stage, hit.code_ref, hit.description,
+  v6_profiling.py:282:                              sub, seg.delta.dt_perf_s - 
+sum(sub.values())))
+  v6_profiling.py:283:    return out
+  v6_profiling.py:284:
+  v6_profiling.py:285:
+  v6_profiling.py:286:def _json(d) -> str:
+  v6_profiling.py:293:        for k, v in d.diag_d_pwh.items():
+  v6_profiling.py:294:            diag[k] = diag.get(k, 0) + v
+> v6_profiling.py:295:    flags = tuple(sorted({f for d in deltas for f in 
+d.flags} | {"aggregate_of_noncontiguous_intervals"}))
+  v6_profiling.py:296:    return E.CounterDelta(min(d.i0 for d in deltas), 
+max(d.i1 for d in deltas), sum(d.d_pwh for d in deltas),
+  v6_profiling.py:297:                          sum(d.d_hns for d in deltas), 
+sum(d.dt_perf_s for d in deltas), deltas[0].latency_a_s,
+  v6_profiling.py:298:                          deltas[-1].latency_b_s, diag, 
+flags)
+  v6_profiling.py:299:
+  v6_profiling.py:300:
+> v6_profiling.py:301:def component_rows(fe: FrameEnergy, mapping: CodecMapping, 
+*, baseline: Optional[E.IdleBaseline] = None,
+  v6_profiling.py:302:                   resolution: Optional[E.ResolutionModel] = 
+None, ram: Optional[E.RamModel] = None,
+  v6_profiling.py:303:                   validation_status: str = 
+E.VALIDATION_DEFAULT, extra: Optional[dict] = None) -> List[dict]:
+  v6_profiling.py:304:    """Lignes de résultats pour UNE image : composants 
+(segments de stage et blocs), sous-opérations (TEMPS seulement),
+> v6_profiling.py:305:    intervalles non attribués (agrégés), groupes contigus, 
+et ligne de l'image entière avec contrôle de partition."""
+  v6_profiling.py:306:    cls = classify_frame(fe, mapping)
+  v6_profiling.py:307:    ctx = dict(fe.context)
+  v6_profiling.py:308:    if extra:
+  v6_profiling.py:309:        ctx.update(extra)
+  v6_profiling.py:310:    common = dict(ctx, frame_ordinal=fe.ordinal, 
+frame_idx=fe.idx, frame_type=fe.ftype, direction=fe.direction,
+  v6_profiling.py:316:    for c in cls:
+  v6_profiling.py:317:        s = c.segment
+> v6_profiling.py:318:        if c.kind == "unassigned_gap":
+> v6_profiling.py:319:            gap_deltas.append(s.delta)
+  v6_profiling.py:320:            gap_dt_perf += s.delta.dt_perf_s
+  v6_profiling.py:321:            continue
+> v6_profiling.py:322:        row = dict(common, seq=s.seq, row_kind=c.kind, 
+branch=c.branch, component=c.component,
+  v6_profiling.py:323:                   pipeline_stage=c.pipeline_stage, 
+segment_name=s.name, prev_stage=s.prev_stage, next_stage=s.next_stage,
+  v6_profiling.py:324:                   code_ref=c.code_ref, 
+description=c.description, time_profiler_s=s.time_profiler_s,
+  v6_profiling.py:325:                   nested_stages_json=_json(s.nested) if 
+s.nested else "")
+> v6_profiling.py:326:        row.update(E.describe_energy(s.delta, **kw))
+  v6_profiling.py:327:        if c.kind == "block":
+  v6_profiling.py:328:            row["subtimes_json"] = _json(c.subtimes)
+  v6_profiling.py:329:            row["unattributed_s"] = c.unattributed_s
+  v6_profiling.py:330:            row["time_profiler_s"] = 
+sum(c.subtimes.values())      # somme des accumulateurs (chronométrés)
+> v6_profiling.py:331:            rows.append(row)
+  v6_profiling.py:332:            for op, t in c.subtimes.items():                 
+      # sous-opérations : TEMPS SEULEMENT
+> v6_profiling.py:333:                rows.append(dict(common, seq=s.seq, 
+row_kind="subop_time_only", branch=c.branch,
+> v6_profiling.py:334:                                 
+component=f"{c.component}.{op}", pipeline_stage=c.pipeline_stage, 
+segment_name=s.name,
+> v6_profiling.py:335:                                 time_profiler_s=t, 
+energy_resolution_status="not_attributed_interleaved",
+> v6_profiling.py:336:                                 
+energy_class="not_attributed_interleaved", energy_reportable=False,
+> v6_profiling.py:337:                                 
+energy_cpu_pkg_gross_j=None, energy_cpu_pkg_net_j=None, energy_ram_modelled_j=None,
+  v6_profiling.py:338:                                 data_origin=fe.origin, 
+validation_status=validation_status,
+  v6_profiling.py:339:                                 description="sous-opération 
+entrelacée : temps chronométré, énergie non attribuée"))
+  v6_profiling.py:340:        else:
+> v6_profiling.py:341:            rows.append(row)
+  v6_profiling.py:342:    if gap_deltas:
+  v6_profiling.py:343:        agg = _sum_noncontiguous(gap_deltas)
+> v6_profiling.py:344:        row = dict(common, seq=-1, 
+row_kind="unassigned_gap_total", branch="-", component="unassigned_gaps",
+> v6_profiling.py:345:                   pipeline_stage="-", 
+segment_name=f"{len(gap_deltas)} intervalles", n_intervals=len(gap_deltas),
+> v6_profiling.py:346:                   time_profiler_s=gap_dt_perf, 
+description="intervalles non attribués (latence d'instrumentation + glue)")
+> v6_profiling.py:347:        row.update(E.describe_energy(agg, **kw))
+  v6_profiling.py:348:        if resolution is not None and resolution.ch is not 
+None and resolution.rel_tolerance is not None:
+  v6_profiling.py:349:            # Ne pas remplacer une mesure invalide par un 
+statut de résolution.
+  v6_profiling.py:350:            if agg.ok and agg.d_hns > 0:
+  v6_profiling.py:351:                us = [
+  v6_profiling.py:352:                    resolution.uncertainty_j(d.e_pkg_j, 
+d.dt_emi_s)
+  v6_profiling.py:356:                # Une incertitude inconnue ne doit jamais 
+être considérée comme zéro.
+  v6_profiling.py:357:                if any(u is None for u in us):
+> v6_profiling.py:358:                    row["energy_u_j"] = None
+> v6_profiling.py:359:                    row["energy_u_rel"] = None
+> v6_profiling.py:360:                    row["energy_resolution_status"] = 
+E.ST_PENDING
+> v6_profiling.py:361:                    row["energy_reportable"] = False
+  v6_profiling.py:362:
+  v6_profiling.py:363:                    prefix = (
+  v6_profiling.py:364:                        "simulated_"
+> v6_profiling.py:365:                        if str(row.get("energy_class", 
+"")).startswith("simulated_")
+  v6_profiling.py:366:                        else ""
+  v6_profiling.py:367:                    )
+> v6_profiling.py:368:                    row["energy_class"] = prefix + 
+"pending_characterisation"
+  v6_profiling.py:369:
+  v6_profiling.py:370:                else:
+  v6_profiling.py:371:                    u = math.sqrt(sum(x * x for x in us))
+  v6_profiling.py:372:                    u_rel = u / abs(agg.e_pkg_j) if 
+agg.e_pkg_j else float("inf")
+  v6_profiling.py:373:
+> v6_profiling.py:374:                    row["energy_u_j"] = u
+> v6_profiling.py:375:                    row["energy_u_rel"] = u_rel
+> v6_profiling.py:376:                    row["energy_resolution_status"] = (
+  v6_profiling.py:377:                        E.ST_RESOLVED
+  v6_profiling.py:378:                        if u_rel <= resolution.rel_tolerance
+  v6_profiling.py:379:                        else E.ST_UNRESOLVED
+  v6_profiling.py:380:                    )
+> v6_profiling.py:381:                    row["energy_reportable"] = (
+> v6_profiling.py:382:                        row["energy_resolution_status"] == 
+E.ST_RESOLVED
+  v6_profiling.py:383:                    )
+> v6_profiling.py:384:        rows.append(row)
+  v6_profiling.py:385:    # groupes
+  v6_profiling.py:386:    by_branch_comp: Dict[Tuple[str, str], Classified] = {}
+  v6_profiling.py:387:    for c in cls:
+  v6_profiling.py:388:        if c.kind in ("stage", "block"):
+> v6_profiling.py:389:            by_branch_comp[(c.branch, c.component)] = c
+  v6_profiling.py:390:    for g in mapping.groups:
+  v6_profiling.py:391:        members = [by_branch_comp.get((g.branch, m)) for m 
+in g.members]
+  v6_profiling.py:392:        if any(m is None for m in members):
+  v6_profiling.py:393:            continue
+  v6_profiling.py:394:        s0 = min(m.segment.seq for m in members)
+  v6_profiling.py:396:        parts = [fe.segments[i].delta for i in range(s0, s1 
++ 1)]
+  v6_profiling.py:397:        merged = E.merge_deltas(parts)
+> v6_profiling.py:398:        row = dict(common, seq=s0, row_kind="group", 
+branch=g.branch, component=g.name, pipeline_stage=members[0].pipeline_stage,
+  v6_profiling.py:399:                   segment_name=f"seq {s0}..{s1}", 
+description=g.description, members_json=_json(list(g.members)),
+  v6_profiling.py:400:                   n_gaps_included=sum(1 for i in range(s0, 
+s1 + 1) if fe.segments[i].kind == "gap"),
+  v6_profiling.py:401:                   
+time_profiler_s=sum((m.segment.time_profiler_s or 0.0) + (sum(m.subtimes.values()) 
+if m.kind == "block" else 0.0)
+  v6_profiling.py:402:                                       for m in members))
+> v6_profiling.py:403:        row.update(E.describe_energy(merged, **kw))
+> v6_profiling.py:404:        rows.append(row)
+> v6_profiling.py:405:    # image entière + contrôle de partition
+  v6_profiling.py:406:    chk = fe.check()
+  v6_profiling.py:407:    stage_block_pwh = sum(c.segment.delta.d_pwh for c in cls 
+if c.kind in ("stage", "io", "block"))
+> v6_profiling.py:408:    unassigned_pwh = sum(c.segment.delta.d_pwh for c in cls 
+if c.kind == "unassigned_gap")
+> v6_profiling.py:409:    unmapped = [c.component for c in cls if 
+c.kind.startswith("unmapped")]
+> v6_profiling.py:410:    row = dict(common, seq=-2, row_kind="frame_total", 
+branch="-", component="__frame__", pipeline_stage="-",
+> v6_profiling.py:411:               segment_name="image entière", 
+n_segments=len(fe.segments), partition_exact=chk["exact"],
+> v6_profiling.py:412:               partition_error_pwh=chk["error_pwh"], 
+partition_error_hns=chk["error_hns"],
+> v6_profiling.py:413:               assigned_energy_fraction=(stage_block_pwh / 
+fe.total.d_pwh) if fe.total.d_pwh else float("nan"),
+> v6_profiling.py:414:               unassigned_energy_fraction=(unassigned_pwh / 
+fe.total.d_pwh) if fe.total.d_pwh else float("nan"),
+> v6_profiling.py:415:               n_unmapped=len(unmapped), 
+unmapped_json=_json(unmapped), time_profiler_s=None)
+> v6_profiling.py:416:    row.update(E.describe_energy(fe.total, **kw))
+> v6_profiling.py:417:    rows.append(row)
+  v6_profiling.py:418:    return rows
+  v6_encoder_profiler.py:1:# -*- coding: utf-8 -*-
+  v6_encoder_profiler.py:2:"""
+> v6_encoder_profiler.py:3:v6_encoder_profiler.py -- VCM-EnergyMap V6 : table de 
+correspondance de l'ENCODEUR (composants scientifiques <-> fonctions
+  v6_encoder_profiler.py:4:réelles de `base_codec.py` / `entropy_codec.py`) et 
+production des lignes de résultats d'une image encodée.
+  v6_encoder_profiler.py:5:
+> v6_encoder_profiler.py:6:Les références (fichier, ligne) sont celles des 
+fichiers AUDITÉS (archive `vcm_energymap_bitstream_patch.zip`). La
+  v6_encoder_profiler.py:7:cohérence des NOMS de stages avec le code source est 
+vérifiée par `test_v6_mapping.py` (aucun composant fictif).
+  v6_encoder_profiler.py:8:
+  v6_encoder_profiler.py:9:PARTICULARITÉS DE L'ARCHITECTURE RÉELLE (à ne pas 
+ignorer)
+  v6_encoder_profiler.py:10:  * Il n'existe PAS d'opération autonome « calcul du 
+résidu » : le résiduel est codé de façon CONDITIONNELLE
+  v6_encoder_profiler.py:11:    (`_enc_tp(self.Residual, x_al, mc, mc, mc)`, 
+base_codec.py l. 245) ; il fait partie des stages `R_*`, en particulier 
+`R_analysis`.
+  v6_encoder_profiler.py:26:from typing import List, Optional
+  v6_encoder_profiler.py:27:
+> v6_encoder_profiler.py:28:import v6_energy_v61 as E
+> v6_encoder_profiler.py:29:from v6_profiling import (BlockSpec, CodecMapping, 
+ComponentSpec, FrameEnergy, GroupSpec, component_rows)
+  v6_encoder_profiler.py:30:
+  v6_encoder_profiler.py:31:BC = "base_codec.py"
+  v6_encoder_profiler.py:32:EC = "entropy_codec.py"
+  v6_encoder_profiler.py:33:
+  v6_encoder_profiler.py:34:
+  v6_encoder_profiler.py:46:    r = _REFS["I" if tag == "I" else "P"]
+  v6_encoder_profiler.py:47:    return {
+> v6_encoder_profiler.py:48:        f"{tag}_analysis": ComponentSpec("analysis", 
+tag, "encoding", f"transformée d'analyse ({lib})", r["analysis"]),
+> v6_encoder_profiler.py:49:        f"{tag}_hyper_analysis": 
+ComponentSpec("hyper_analysis", tag, "encoding", f"hyper-analyse ({lib})", 
+r["hyper_analysis"]),
+> v6_encoder_profiler.py:50:        f"{tag}_z_quantize": 
+ComponentSpec("z_quantize", tag, "encoding", "quantification de l'hyper-latent z",
+  v6_encoder_profiler.py:51:                                           f"{EC}: 
+encode_factorized l.141"),
+> v6_encoder_profiler.py:52:        f"{tag}_z_pmf": 
+ComponentSpec("z_probability_model", tag, "encoding",
+  v6_encoder_profiler.py:53:                                      "modélisation 
+probabiliste de z (pmf du prior factorisé)", f"{EC}: encode_factorized l.146"),
+> v6_encoder_profiler.py:54:        f"{tag}_z_rangecode": 
+ComponentSpec("z_entropy_coding", tag, "encoding", "codage entropique de z (range 
+coder)",
+  v6_encoder_profiler.py:55:                                            f"{EC}: 
+encode_factorized l.150"),
+> v6_encoder_profiler.py:56:        f"{tag}_cond_net": 
+ComponentSpec("hyper_synthesis", tag, "encoding",
+  v6_encoder_profiler.py:57:                                         
+"hyper-synthèse / réseau de conditionnement (paramètres de probabilité de y)",
+  v6_encoder_profiler.py:58:                                         
+r["cond_net"]),
+> v6_encoder_profiler.py:59:        f"{tag}_y_quantize": 
+ComponentSpec("y_quantize", tag, "encoding",
+  v6_encoder_profiler.py:60:                                           
+"quantification de y (inclut le calcul de bits estimés diagnostiques)", 
+r["y_quantize"]),
+> v6_encoder_profiler.py:61:        f"{tag}_synthesis": 
+ComponentSpec("local_reconstruction", tag, "encoding",
+  v6_encoder_profiler.py:62:                                          
+"reconstruction locale de l'encodeur (référence de l'image suivante)", 
+r["synthesis"]),
+  v6_encoder_profiler.py:63:    }
+  v6_encoder_profiler.py:64:
+  v6_encoder_profiler.py:65:
+  v6_encoder_profiler.py:66:def _groups(tag: str) -> List[GroupSpec]:
+  v6_encoder_profiler.py:79:def build_encoder_mapping() -> CodecMapping:
+  v6_encoder_profiler.py:80:    stages = {}
+> v6_encoder_profiler.py:81:    stages["align"] = ComponentSpec("align", "-", 
+"preprocessing", "alignement (padding) de l'image, DANS le codec",
+  v6_encoder_profiler.py:82:                                    f"{BC}: 
+encode_frame l.211 (I) / l.231 (P) -> self.align.align")
+> v6_encoder_profiler.py:83:    stages["crop_clamp"] = ComponentSpec("crop_clamp", 
+"-", "postprocessing", "rognage et saturation de la reconstruction locale",
+  v6_encoder_profiler.py:84:                                         f"{BC}: 
+encode_frame l.226 (I) / l.247 (P)")
+> v6_encoder_profiler.py:85:    stages["motion_estimation"] = 
+ComponentSpec("motion_estimation", "-", "encoding", "estimation du mouvement 
+(réseau de flot)",
+  v6_encoder_profiler.py:86:                                                
+f"{BC}: encode_frame l.236 (encodeur seulement)")
+> v6_encoder_profiler.py:87:    stages["motion_prediction"] = 
+ComponentSpec("motion_prediction", "-", "encoding",
+  v6_encoder_profiler.py:88:                                                
+"prédiction du mouvement (à partir de la 2e image P d'un GOP)",
+  v6_encoder_profiler.py:89:                                                
+f"{BC}: encode_frame l.239")
+> v6_encoder_profiler.py:90:    stages["motion_compensation"] = 
+ComponentSpec("motion_compensation", "-", "encoding",
+  v6_encoder_profiler.py:91:                                                  
+"compensation de mouvement (rééchantillonnage + réseau MC)",
+  v6_encoder_profiler.py:92:                                                  
+f"{BC}: _motion_compensation l.197-203")
+  v6_encoder_profiler.py:93:    for tag in ("I", "M", "R"):
+  v6_encoder_profiler.py:94:        stages.update(_branch_specs(tag))
+  v6_encoder_profiler.py:95:    blocks = [
+  v6_encoder_profiler.py:100:    ]
+  v6_encoder_profiler.py:101:    for tag in ("M", "R"):
+> v6_encoder_profiler.py:102:        blocks.append(BlockSpec("y_entropy_block", 
+tag, "encoding",
+  v6_encoder_profiler.py:103:                                "boucle entrelacée 
+par blocs : pmf + range coder de y (+ bits estimés)",
+  v6_encoder_profiler.py:104:                                f"{EC}: 
+encode_gaussian l.201-231 (boucle l.217-222, accumulateurs l.225-226)",
+  v6_encoder_profiler.py:105:                                (("probability_pmf", 
+f"{tag}_y_pmf"), ("entropy_coding", f"{tag}_y_rangecode"))))
+  v6_encoder_profiler.py:106:    groups: List[GroupSpec] = []
+  v6_encoder_profiler.py:107:    for tag in ("I", "M", "R"):
+  v6_encoder_profiler.py:113:
+  v6_encoder_profiler.py:114:
+> v6_encoder_profiler.py:115:def encoder_rows(fe: FrameEnergy, *, baseline: 
+Optional[E.IdleBaseline] = None,
+  v6_encoder_profiler.py:116:                 resolution: 
+Optional[E.ResolutionModel] = None, ram: Optional[E.RamModel] = None,
+  v6_encoder_profiler.py:117:                 validation_status: str = 
+E.VALIDATION_DEFAULT, extra: Optional[dict] = None) -> List[dict]:
+> v6_encoder_profiler.py:118:    """Lignes de résultats d'UNE image encodée 
+(composants, blocs, sous-opérations en temps seul, intervalles non attribués,
+  v6_encoder_profiler.py:119:    groupes contigus, image entière). `fe.direction` 
+doit être 'enc'."""
+  v6_encoder_profiler.py:120:    if fe.direction != "enc":
+> v6_encoder_profiler.py:121:        raise ValueError(f"encoder_rows attend 
+direction='enc', reçu {fe.direction!r}")
+> v6_encoder_profiler.py:122:    return component_rows(fe, ENCODER_MAPPING, 
+baseline=baseline, resolution=resolution, ram=ram,
+  v6_encoder_profiler.py:123:                          
+validation_status=validation_status, extra=extra)
+  v6_decoder_profiler.py:1:# -*- coding: utf-8 -*-
+  v6_decoder_profiler.py:2:"""
+> v6_decoder_profiler.py:3:v6_decoder_profiler.py -- VCM-EnergyMap V6 : table de 
+correspondance du DÉCODEUR (composants scientifiques <-> fonctions
+  v6_decoder_profiler.py:4:réelles de `base_codec.py` / `entropy_codec.py`) et 
+production des lignes de résultats d'une image décodée.
+  v6_decoder_profiler.py:5:
+> v6_decoder_profiler.py:6:Références (fichier, ligne) : fichiers audités 
+(`vcm_energymap_bitstream_patch.zip`). Les NOMS de stages sont vérifiés
+  v6_decoder_profiler.py:7:contre le code source par `test_v6_mapping.py`.
+  v6_decoder_profiler.py:8:
+  v6_decoder_profiler.py:9:PARTICULARITÉS DE L'ARCHITECTURE RÉELLE
+  v6_decoder_profiler.py:10:  * Le décodeur n'a PAS de réseau d'estimation de 
+mouvement (`MENet` absent, base_codec.py l. 13, 49).
+  v6_decoder_profiler.py:11:  * Pas d'étape « raffinement » séparée : 
+l'amélioration de la compensation est dans `motion_compensation`
+  v6_decoder_profiler.py:17:      - image I : `decode_context_gmm` 
+(entropy_codec.py l. 325-345) : réseau de contexte, pmf et décodage range 
+ENTRELACÉS
+  v6_decoder_profiler.py:18:        à chaque position (l. 332-336), accumulateurs 
+`I_y_context_net`, `I_y_pmf`, `I_y_rangedecode`. La déquantification
+> v6_decoder_profiler.py:19:        de y n'a PAS de stage dans ce chemin (l. 343) 
+: elle est dans l'intervalle du bloc (part « non attribuée »).
+  v6_decoder_profiler.py:20:      - images P (M, R) : `decode_gaussian` (l. 
+234-262) : accumulateurs `*_y_pmf`, `*_y_rangedecode`, puis stage
+  v6_decoder_profiler.py:21:        `*_y_dequantize`.
+  v6_decoder_profiler.py:22:    L'énergie n'est attribuée qu'au BLOC 
+(`y_entropy_block`) ; les sous-opérations ne reçoivent que des temps.
+  v6_decoder_profiler.py:23:  * La lecture du bitstream (`bitstream_read`) et 
+l'écriture PNG (`image_write`) sont des stages de l'APPELANT
+  v6_decoder_profiler.py:24:    (profiling.IO_STAGES) : ils sont reconnus par 
+`IO_SPECS` s'ils sont exécutés dans l'image avec le même profileur.
+  v6_decoder_profiler.py:28:from typing import List, Optional
+  v6_decoder_profiler.py:29:
+> v6_decoder_profiler.py:30:import v6_energy_v61 as E
+> v6_decoder_profiler.py:31:from v6_profiling import (BlockSpec, CodecMapping, 
+ComponentSpec, FrameEnergy, GroupSpec, component_rows)
+  v6_decoder_profiler.py:32:
+  v6_decoder_profiler.py:33:BC = "base_codec.py"
+  v6_decoder_profiler.py:34:EC = "entropy_codec.py"
+  v6_decoder_profiler.py:35:
+  v6_decoder_profiler.py:36:_PREF = f"{BC}: _dec_hp l.173-180 / _dec_tp l.182-195"
+  v6_decoder_profiler.py:43:    r = _REFS["I" if tag == "I" else "P"]
+  v6_decoder_profiler.py:44:    s = {
+> v6_decoder_profiler.py:45:        f"{tag}_z_pmf": 
+ComponentSpec("z_probability_model", tag, "decoding", "modélisation probabiliste 
+de z (pmf du prior factorisé)",
+  v6_decoder_profiler.py:46:                                      f"{EC}: 
+decode_factorized l.164"),
+> v6_decoder_profiler.py:47:        f"{tag}_z_rangedecode": 
+ComponentSpec("z_entropy_decoding", tag, "decoding", "décodage entropique de z 
+(range decoder)",
+  v6_decoder_profiler.py:48:                                              f"{EC}: 
+decode_factorized l.166"),
+> v6_decoder_profiler.py:49:        f"{tag}_z_dequantize": 
+ComponentSpec("z_dequantize", tag, "decoding", "déquantification de z",
+  v6_decoder_profiler.py:50:                                             f"{EC}: 
+decode_factorized l.171"),
+> v6_decoder_profiler.py:51:        f"{tag}_cond_net": 
+ComponentSpec("hyper_synthesis", tag, "decoding",
+  v6_decoder_profiler.py:52:                                         
+"hyper-synthèse / réseau de conditionnement (paramètres de probabilité de y)", 
+r["cond_net"]),
+> v6_decoder_profiler.py:53:        f"{tag}_synthesis": ComponentSpec("synthesis", 
+tag, "decoding", f"synthèse ({lib})", r["synthesis"]),
+  v6_decoder_profiler.py:54:    }
+  v6_decoder_profiler.py:55:    if tag != "I":
+> v6_decoder_profiler.py:56:        s[f"{tag}_y_dequantize"] = 
+ComponentSpec("y_dequantize", tag, "decoding", "déquantification de y (après la 
+boucle)",
+  v6_decoder_profiler.py:57:                                                 
+f"{EC}: decode_gaussian l.255")
+  v6_decoder_profiler.py:58:    return s
+  v6_decoder_profiler.py:59:
+  v6_decoder_profiler.py:60:
+  v6_decoder_profiler.py:61:def _groups(tag: str) -> List[GroupSpec]:
+  v6_decoder_profiler.py:67:    ]
+  v6_decoder_profiler.py:68:    if tag == "I":
+> v6_decoder_profiler.py:69:        g.append(GroupSpec("bitstream_to_latents", 
+tag, ("z_probability_model", "z_entropy_decoding", "z_dequantize",
+  v6_decoder_profiler.py:70:                                                       
+  "hyper_synthesis", "y_entropy_block"),
+  v6_decoder_profiler.py:71:                           "du flux binaire aux 
+latents (avant la synthèse)"))
+  v6_decoder_profiler.py:72:    else:
+> v6_decoder_profiler.py:73:        g.append(GroupSpec("bitstream_to_latents", 
+tag, ("z_probability_model", "z_entropy_decoding", "z_dequantize",
+  v6_decoder_profiler.py:74:                                                       
+  "hyper_synthesis", "y_entropy_block", "y_dequantize"),
+  v6_decoder_profiler.py:75:                           "du flux binaire aux 
+latents déquantifiés (avant la synthèse)"))
+  v6_decoder_profiler.py:76:    return g
+  v6_decoder_profiler.py:77:
+  v6_decoder_profiler.py:78:
+  v6_decoder_profiler.py:79:def build_decoder_mapping() -> CodecMapping:
+  v6_decoder_profiler.py:80:    stages = {}
+> v6_decoder_profiler.py:81:    stages["align"] = ComponentSpec("align", "-", 
+"preprocessing", "alignement (padding), image P seulement, DANS le codec",
+  v6_decoder_profiler.py:82:                                    f"{BC}: 
+decode_frame l.276")
+> v6_decoder_profiler.py:83:    stages["crop_clamp"] = ComponentSpec("crop_clamp", 
+"-", "postprocessing", "rognage et saturation de l'image reconstruite",
+  v6_decoder_profiler.py:84:                                         f"{BC}: 
+decode_frame l.272 (I) / l.289 (P)")
+> v6_decoder_profiler.py:85:    stages["motion_prediction"] = 
+ComponentSpec("motion_prediction", "-", "decoding",
+  v6_decoder_profiler.py:86:                                                
+"prédiction du mouvement (à partir de la 2e image P d'un GOP)",
+  v6_decoder_profiler.py:87:                                                
+f"{BC}: decode_frame l.281")
+> v6_decoder_profiler.py:88:    stages["motion_compensation"] = 
+ComponentSpec("motion_compensation", "-", "decoding",
+  v6_decoder_profiler.py:89:                                                  
+"compensation de mouvement (rééchantillonnage + réseau MC)",
+  v6_decoder_profiler.py:90:                                                  
+f"{BC}: _motion_compensation l.197-203 ; decode_frame l.286")
+  v6_decoder_profiler.py:91:    for tag in ("I", "M", "R"):
+  v6_decoder_profiler.py:92:        stages.update(_branch_specs(tag))
+  v6_decoder_profiler.py:93:    blocks = [
+  v6_decoder_profiler.py:98:    ]
+  v6_decoder_profiler.py:99:    for tag in ("M", "R"):
+> v6_decoder_profiler.py:100:        blocks.append(BlockSpec("y_entropy_block", 
+tag, "decoding",
+  v6_decoder_profiler.py:101:                                "boucle entrelacée 
+par blocs : pmf + décodage range de y",
+  v6_decoder_profiler.py:102:                                f"{EC}: 
+decode_gaussian l.234-262 (accumulateurs l.253-254)",
+  v6_decoder_profiler.py:103:                                (("probability_pmf", 
+f"{tag}_y_pmf"), ("entropy_decoding", f"{tag}_y_rangedecode"))))
+  v6_decoder_profiler.py:104:    groups: List[GroupSpec] = []
+  v6_decoder_profiler.py:105:    for tag in ("I", "M", "R"):
+  v6_decoder_profiler.py:111:
+  v6_decoder_profiler.py:112:
+> v6_decoder_profiler.py:113:def decoder_rows(fe: FrameEnergy, *, baseline: 
+Optional[E.IdleBaseline] = None,
+  v6_decoder_profiler.py:114:                 resolution: 
+Optional[E.ResolutionModel] = None, ram: Optional[E.RamModel] = None,
+  v6_decoder_profiler.py:115:                 validation_status: str = 
+E.VALIDATION_DEFAULT, extra: Optional[dict] = None) -> List[dict]:
+  v6_decoder_profiler.py:116:    """Lignes de résultats d'UNE image décodée. 
+`fe.direction` doit être 'dec'."""
+  v6_decoder_profiler.py:117:    if fe.direction != "dec":
+> v6_decoder_profiler.py:118:        raise ValueError(f"decoder_rows attend 
+direction='dec', reçu {fe.direction!r}")
+> v6_decoder_profiler.py:119:    return component_rows(fe, DECODER_MAPPING, 
+baseline=baseline, resolution=resolution, ram=ram,
+  v6_decoder_profiler.py:120:                          
+validation_status=validation_status, extra=extra)
+
+
