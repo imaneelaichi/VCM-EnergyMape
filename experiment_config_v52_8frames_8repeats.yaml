@@ -1,0 +1,122 @@
+schema_version: 1
+paths:
+  results_root: results/VCM_EnergyMap
+  results_group: exp3_v52_8f_r8_base134
+  checkpoints_dir: checkpoints/base
+  checkpoint_file_pattern: checkpoint_{checkpoint}.pth.tar
+  inputs_cache: inputs_cache
+allowed:
+  gop:
+  - 4
+  - 8
+  resolution:
+  - 768x432
+  - 384x216
+  checkpoint:
+  - base_1
+  - base_3
+  - base_4
+defaults:
+  video:
+    name: videos_5
+    frames_dir: videos_5/input_png
+    prefix: frame_
+    start_index: 1
+    fps: null
+  frames:
+    count: 8
+  repeats: 8
+  gop: 4
+  resolution: 768x432
+  checkpoint: base_1
+  codec:
+    closed_gop: false
+    threads: 2
+    warmup_frames: 2
+  resize:
+    method: lanczos
+    allow_upscale: false
+    allow_aspect_change: false
+  detector:
+    name: yolo
+    weights: yolov5s.pt
+    conf_threshold: 0.25
+    iou_threshold: 0.45
+    imgsz: 640
+    classes: [0, 2]
+    device: cpu
+  energy:
+    country_iso_code: MAR
+    tracking_mode: machine
+    measure_power_secs: 1.0
+    idle_seconds: 30.0
+    idle_between_seconds: 15.0
+    cooldown_seconds: 30.0
+    expected_channel: RAPL_Package0_PKG
+    require_confirmed_rapl: true
+  measurement:
+    profiler_coverage_min: 0.9
+    profiler_coverage_max: 1.001
+  validation:
+    probe_frames: 4
+  estimate:
+    reference_resolution: 768x432
+    scale_with_pixels: true
+    enc_I_s: 66.1
+    enc_P_s: 43.9
+    dec_I_s: 74.7
+    dec_P_s: 33.1
+  limits:
+    max_hours_per_config: 4.0
+batch:
+  stop_on_failure: true
+  cooldown_between_configs_s: 60
+experiments:
+- id: C1
+  gop: 4
+  resolution: 768x432
+  checkpoint: base_1
+- id: C2
+  gop: 4
+  resolution: 768x432
+  checkpoint: base_3
+- id: C3
+  gop: 4
+  resolution: 768x432
+  checkpoint: base_4
+- id: C4
+  gop: 4
+  resolution: 384x216
+  checkpoint: base_1
+- id: C5
+  gop: 4
+  resolution: 384x216
+  checkpoint: base_3
+- id: C6
+  gop: 4
+  resolution: 384x216
+  checkpoint: base_4
+- id: C7
+  gop: 8
+  resolution: 768x432
+  checkpoint: base_1
+- id: C8
+  gop: 8
+  resolution: 768x432
+  checkpoint: base_3
+- id: C9
+  gop: 8
+  resolution: 768x432
+  checkpoint: base_4
+- id: C10
+  gop: 8
+  resolution: 384x216
+  checkpoint: base_1
+- id: C11
+  gop: 8
+  resolution: 384x216
+  checkpoint: base_3
+- id: C12
+  gop: 8
+  resolution: 384x216
+  checkpoint: base_4
