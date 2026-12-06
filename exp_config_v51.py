@@ -466,6 +466,10 @@ def print_checks(title, checks):
 def to_namespace(R, inputs_dir, extra=None):
     est, _ = estimate_params(R)
     E, M, C = R["energy"], R["measurement"], R["codec"]
+    D = R["detector"]
+    detector_weights = Path(D["weights"])
+    if not detector_weights.is_absolute():
+        detector_weights = Path(R["paths"]["project_root"]) / detector_weights
     a = argparse.Namespace(
         no_frames=R["frames_count"], repeats=R["repeats"], gop=R["gop"],
         checkpoint=R["ckpt_id"], checkpoint_name=R["checkpoint"], checkpoint_file=R["paths"]["checkpoint_file"],
@@ -481,7 +485,8 @@ def to_namespace(R, inputs_dir, extra=None):
         est_dec_P_s=est["dec_P_s"], max_hours=float(R["limits"]["max_hours_per_config"]),
         check_energy=False, check_seconds=20.0, expected_channel=E["expected_channel"] or "",
         allow_unconfirmed_rapl=not bool(E["require_confirmed_rapl"]),
-        height=R["H"], width=R["W"], config_id=R["id"], fps=R["fps"], fps_assumed=R["fps_assumed"])
+        height=R["H"], width=R["W"], config_id=R["id"], fps=R["fps"], fps_assumed=R["fps_assumed"],
+        detector=dict(D), detector_weights_path=str(detector_weights.resolve()))
     for k, v in (extra or {}).items():
         setattr(a, k, v)
     return a
@@ -506,4 +511,12 @@ def namespace_consistency(R, a):
              ("cooldown", a.cooldown, float(E["cooldown_seconds"])), ("expected_channel", a.expected_channel, E["expected_channel"] or ""),
              ("allow_unconfirmed_rapl", a.allow_unconfirmed_rapl, not bool(E["require_confirmed_rapl"])),
              ("cov_min", a.cov_min, float(M["profiler_coverage_min"])), ("cov_max", a.cov_max, float(M["profiler_coverage_max"]))]
+    D = R["detector"]
+    expected_weights = Path(D["weights"])
+    if not expected_weights.is_absolute():
+        expected_weights = Path(R["paths"]["project_root"]) / expected_weights
+    pairs.extend([
+        ("detector", a.detector, dict(D)),
+        ("detector_weights_path", a.detector_weights_path, str(expected_weights.resolve())),
+    ])
     return [f"{n}: moteur={x!r} != YAML={y!r}" for n, x, y in pairs if x != y]
